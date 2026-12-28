@@ -1,0 +1,154 @@
+﻿<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Enterprise RAG — pgvector + Ollama</title>
+  <style>
+    :root { --bg: #0f172a; --card: #1e293b; --border: #334155; --text: #f1f5f9; --muted: #94a3b8; --accent: #38bdf8; }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+    body { margin: 0; background: var(--bg); color: var(--text); display: flex; justify-content: center; padding: 32px 16px; }
+    .container { width: 100%; max-width: 820px; }
+    h1 { margin: 0 0 6px; font-size: 1.5rem; }
+    .subtitle { color: var(--muted); margin: 0 0 24px; font-size: 0.92rem; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; margin-bottom: 18px; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
+    input[type="text"], input[type="number"], textarea {
+      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: #0f172a; color: var(--text); font-size: 0.95rem;
+    }
+    textarea { resize: vertical; min-height: 76px; }
+    .row { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 12px; margin-top: 12px; }
+    .actions { display: flex; align-items: center; justify-content: space-between; margin-top: 14px; }
+    button {
+      background: var(--accent); color: #0f172a; border: none; border-radius: 8px;
+      padding: 10px 20px; font-weight: 600; font-size: 0.95rem; cursor: pointer;
+    }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    .status { font-size: 0.85rem; color: var(--muted); }
+    .answer { white-space: pre-wrap; line-height: 1.6; font-size: 0.98rem; }
+    .warn { color: #fbbf24; font-size: 0.85rem; margin-bottom: 10px; }
+    .sources { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    .source-item { background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 0.88rem; display: flex; justify-content: space-between; }
+    .timings { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    .pill { background: #0f172a; border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; font-size: 0.8rem; color: var(--muted); }
+    .pill strong { color: var(--text); }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Enterprise RAG (pgvector + Ollama)</h1>
+    <p class="subtitle">Offline hybrid RRF retrieval (HNSW + GIN) &amp; grounded local synthesis</p>
+
+    <div class="card">
+      <label for="query">Question</label>
+      <textarea id="query" placeholder="e.g., How did I reduce AWS NAT Gateway networking costs?"></textarea>
+
+      <div class="row">
+        <div>
+          <label for="source_filter">Source filter (optional filename)</label>
+          <input id="source_filter" type="text" placeholder="Shahraan_Hussain_US_Resume.pdf" />
+        </div>
+        <div>
+          <label for="limit">Top K chunks</label>
+          <input id="limit" type="number" min="1" max="15" value="3" />
+        </div>
+        <div>
+          <label for="hybrid">Retrieval mode</label>
+          <label style="display:flex;align-items:center;gap:8px;margin-top:10px;color:var(--text);">
+            <input id="hybrid" type="checkbox" checked /> Hybrid RRF
+          </label>
+        </div>
+      </div>
+
+      <div class="actions">
+        <span id="status" class="status">Ready</span>
+        <button id="askBtn" onclick="ask()">Ask</button>
+      </div>
+    </div>
+
+    <div id="resultCard" class="card hidden">
+      <div id="warn" class="warn hidden">Low similarity warning (top chunk similarity &lt; 0.55)</div>
+      <div id="answer" class="answer"></div>
+
+      <h3 style="margin:18px 0 8px;font-size:0.95rem;color:var(--muted);">Sources</h3>
+      <div id="sources" class="sources"></div>
+
+      <h3 style="margin:18px 0 8px;font-size:0.95rem;color:var(--muted);">Stage Timings</h3>
+      <div id="timings" class="timings"></div>
+    </div>
+  </div>
+
+  <script>
+    async function ask() {
+      const query = document.getElementById("query").value.trim();
+      if (!query) return;
+
+      const btn = document.getElementById("askBtn");
+      const status = document.getElementById("status");
+      const resultCard = document.getElementById("resultCard");
+      btn.disabled = true;
+      status.textContent = "Querying PostgreSQL + Ollama...";
+
+      const sourceFilter = document.getElementById("source_filter").value.trim();
+      const body = {
+        query,
+        limit: parseInt(document.getElementById("limit").value, 10) || 3,
+        hybrid: document.getElementById("hybrid").checked,
+      };
+      if (sourceFilter) body.source_filter = sourceFilter;
+
+      try {
+        const res = await fetch("/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+        const data = await res.json();
+
+        document.getElementById("answer").textContent = data.answer;
+        document.getElementById("warn").classList.toggle("hidden", !data.low_similarity_warning);
+
+        const sourcesEl = document.getElementById("sources");
+        sourcesEl.innerHTML = "";
+        (data.sources || []).forEach(s => {
+          const div = document.createElement("div");
+          div.className = "source-item";
+          div.innerHTML = `<span>${s.source} #${s.chunk_index}</span><span style="color:#94a3b8">sim=${s.similarity} | rrf=${s.rrf_score}</span>`;
+          sourcesEl.appendChild(div);
+        });
+
+        const t = data.timings || {};
+        const timingsEl = document.getElementById("timings");
+        timingsEl.innerHTML = "";
+        [
+          ["embed", `${t.embed_s ?? "-"}s`],
+          ["db", `${t.db_s ?? "-"}s`],
+          ["ollama_load", `${t.ollama_load_s ?? "-"}s`],
+          ["prompt_eval", `${t.prompt_eval_s ?? "-"}s`],
+          ["gen", `${t.gen_s ?? "-"}s (${t.tok_per_s ?? "-"} tok/s)`],
+          ["total", `${t.total_s ?? "-"}s`],
+        ].forEach(([k, v]) => {
+          const pill = document.createElement("span");
+          pill.className = "pill";
+          pill.innerHTML = `${k}: <strong>${v}</strong>`;
+          timingsEl.appendChild(pill);
+        });
+
+        resultCard.classList.remove("hidden");
+        status.textContent = `Done in ${t.total_s ?? "?"}s`;
+      } catch (err) {
+        status.textContent = `Error: ${err.message}`;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    document.getElementById("query").addEventListener("keydown", e => {
+      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) ask();
+    });
+  </script>
+</body>
+</html>
