@@ -176,7 +176,7 @@ Invoke-RestMethod -Uri http://127.0.0.1:8000/ask `
 
 ---
 
-## Week 4 Operations & Handover Roadmap
+## Operations & Handover Roadmap
 - **Security:** Add `X-API-Key` middleware and structured JSON request logging.
 - **Ingestion Automation:** Add SHA-256 content-hashed `POST /ingest` endpoint to skip unchanged files and upsert updates.
 - **Packaging:** Add a `docker-compose.yml` for reproducible PostgreSQL + `pgvector` + FastAPI deployment.
